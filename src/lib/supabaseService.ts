@@ -37,6 +37,9 @@ function mapSupabaseError(message: string): string {
   }
   if (lower.includes('password should be at least')) return 'Password minimal 6 karakter.';
   if (lower.includes('invalid api key')) return 'VITE_SUPABASE_ANON_KEY tidak valid.';
+  if (lower.includes('email') && lower.includes('invalid')) {
+    return 'Supabase menolak format email internal @sakutenang.app. Pastikan endpoint /api/auth/register aktif dan SUPABASE_SERVICE_ROLE_KEY sudah ditambahkan di Environment Variables Vercel.';
+  }
   return message;
 }
 
@@ -117,6 +120,45 @@ export async function supabaseRegister(
   const cleanUser = username.trim().toLowerCase();
   const email = usernameToEmail(cleanUser);
   const safeName = displayName?.trim() || username.trim();
+
+  // Register via server-side endpoint using SUPABASE_SERVICE_ROLE_KEY so Supabase
+  // marks the synthetic ID-login email as confirmed and skips outbound mail validation.
+  let usedAdminEndpoint = false;
+  try {
+    const res = await fetch('/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: cleanUser, password, displayName: safeName }),
+    });
+    const text = await res.text();
+    let payload: { error?: string; code?: string } | null = null;
+    try {
+      payload = text ? (JSON.parse(text) as { error?: string; code?: string }) : null;
+    } catch {
+      payload = null;
+    }
+
+    const isSpaFallback = payload === null && text.trim().startsWith('<');
+    if (!isSpaFallback && res.status !== 404) {
+      usedAdminEndpoint = true;
+      if (!res.ok) {
+        throw new Error(payload?.error || `Pendaftaran gagal (kode ${res.status}).`);
+      }
+    }
+  } catch (err) {
+    if (usedAdminEndpoint) {
+      throw err instanceof Error ? err : new Error('Gagal membuat akun.');
+    }
+    // Network/fallback error when /api/auth/register is unavailable (e.g. pure static dev).
+  }
+
+  if (usedAdminEndpoint) {
+    const { data, error } = await client.auth.signInWithPassword({ email, password });
+    if (error) throw new Error(mapSupabaseError(error.message));
+    if (!data.user) throw new Error('Akun dibuat, namun gagal memulai sesi masuk.');
+    await supabaseSeedDemoData(data.user.id, false);
+    return mapUser(data.user);
+  }
 
   const { data, error } = await client.auth.signUp({
     email,
